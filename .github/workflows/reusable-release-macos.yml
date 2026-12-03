@@ -157,6 +157,7 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          PROVISIONING_PROFILE: ${{ secrets.PROVISIONING_PROFILE }}
           REQUIRE_NOTARIZATION: '1'
         run: |
           set -euo pipefail
