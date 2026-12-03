@@ -4,6 +4,7 @@ on:
   workflow_call:
     inputs:
       runs-on:
+        description: A runner label, or a JSON array of labels such as '["self-hosted","mac-mini"]'
         type: string
         default: xcode-27
       xcode-path:
@@ -33,7 +34,7 @@ permissions:
 
 jobs:
   validate:
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
@@ -81,9 +82,22 @@ jobs:
           fi
       - name: Select Xcode
         if: inputs.xcode-path != '' && runner.os == 'macOS'
+        env:
+          XCODE_PATH: ${{ inputs.xcode-path }}
         run: |
           set -euo pipefail
-          sudo xcode-select -s "${{ inputs.xcode-path }}"
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            sudo xcode-select -s "$XCODE_PATH"
+          else
+            # Self-hosted: never change the machine-wide Xcode; point only this job at it.
+            if [ ! -d "$XCODE_PATH" ]; then
+              echo "::notice::$XCODE_PATH isn't installed on this runner; using $(xcode-select -p)"
+              XCODE_PATH="$(xcode-select -p)"
+              XCODE_PATH="${XCODE_PATH%/Contents/Developer}"
+            fi
+            export DEVELOPER_DIR="$XCODE_PATH/Contents/Developer"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
           xcodebuild -version
           swift --version
       - name: Setup

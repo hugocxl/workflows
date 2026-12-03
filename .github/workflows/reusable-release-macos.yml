@@ -28,6 +28,7 @@ on:
         type: string
         default: /Applications/Xcode_27.1.app
       runs-on:
+        description: A runner label, or a JSON array of labels such as '["self-hosted","mac-mini"]'
         type: string
         default: xcode-27
       timeout-minutes:
@@ -39,7 +40,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
@@ -108,9 +109,22 @@ jobs:
             echo "RELEASE_CHANNEL=beta"
           } >> "$GITHUB_ENV"
       - name: Select Xcode
+        env:
+          XCODE_PATH: ${{ inputs.xcode-path }}
         run: |
           set -euo pipefail
-          sudo xcode-select -s "${{ inputs.xcode-path }}"
+          if [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            sudo xcode-select -s "$XCODE_PATH"
+          else
+            # Self-hosted: never change the machine-wide Xcode; point only this job at it.
+            if [ ! -d "$XCODE_PATH" ]; then
+              echo "::notice::$XCODE_PATH isn't installed on this runner; using $(xcode-select -p)"
+              XCODE_PATH="$(xcode-select -p)"
+              XCODE_PATH="${XCODE_PATH%/Contents/Developer}"
+            fi
+            export DEVELOPER_DIR="$XCODE_PATH/Contents/Developer"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
           xcodebuild -version
           swift --version
       - name: Setup
@@ -144,7 +158,17 @@ jobs:
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH" "$HOME/Library/Keychains/login.keychain-db"
+          # Prepend the job's keychain to the user's search list, keeping what's there (a self-hosted Mac's own
+          # keychains); the lock serializes this with other runners on the same Mac. "Remove signing keychain" undoes it.
+          LOCK="${TMPDIR:-/tmp}/hugocxl-ci-keychain.lock"
+          for _ in $(seq 1 60); do mkdir "$LOCK" 2>/dev/null && break; sleep 1; done
+          SEARCH_LIST=()
+          while IFS= read -r KEYCHAIN; do
+            KEYCHAIN="$(printf '%s' "$KEYCHAIN" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [ -n "$KEYCHAIN" ] && SEARCH_LIST+=("$KEYCHAIN")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" ${SEARCH_LIST[@]+"${SEARCH_LIST[@]}"}
+          rmdir "$LOCK" 2>/dev/null || true
           security import "$CERTIFICATE" -k "$KEYCHAIN_PATH" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/Developer ID Application:/ {print $2; exit}')"
@@ -248,5 +272,15 @@ jobs:
         run: |
           set -euo pipefail
           KEYCHAIN_PATH="$RUNNER_TEMP/release-signing.keychain-db"
-          if [ -f "$KEYCHAIN_PATH" ]; then security delete-keychain "$KEYCHAIN_PATH"; fi
+          LOCK="${TMPDIR:-/tmp}/hugocxl-ci-keychain.lock"
+          for _ in $(seq 1 60); do mkdir "$LOCK" 2>/dev/null && break; sleep 1; done
+          if [ -f "$KEYCHAIN_PATH" ]; then security delete-keychain "$KEYCHAIN_PATH" || true; fi
+          # Drop the job's keychain from the search list even if its file is already gone; keep everything else.
+          SEARCH_LIST=()
+          while IFS= read -r KEYCHAIN; do
+            KEYCHAIN="$(printf '%s' "$KEYCHAIN" | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+            [ -n "$KEYCHAIN" ] && [ "$KEYCHAIN" != "$KEYCHAIN_PATH" ] && SEARCH_LIST+=("$KEYCHAIN")
+          done < <(security list-keychains -d user)
+          if [ "${#SEARCH_LIST[@]}" -gt 0 ]; then security list-keychains -d user -s "${SEARCH_LIST[@]}"; fi
+          rmdir "$LOCK" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/release-certificate.p12" "$RUNNER_TEMP/AuthKey.p8"
