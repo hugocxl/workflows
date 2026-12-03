@@ -24,7 +24,7 @@ TEAM_ID=JFMWLVS6WR
 REPOS=(
     "hugocxl/tab|Tab update signing key|tab-release"
     "hugocxl/filmatte|Filmatte update signing key|filmatte-release"
-    "hugocxl/quickshot||"
+    "hugocxl/snapshot||"
     "hugocxl/screen-director||"
 )
 LEGACY_SECRETS=(APPLE_ID APPLE_APP_SPECIFIC_PASSWORD)
