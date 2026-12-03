@@ -41,7 +41,7 @@ jobs:
         run: npm ci
       - name: Use the newest @hugocxl releases
         if: '!inputs.static-only && inputs.update-hugocxl-packages'
-        run: npm install --no-save @hugocxl/design-system@latest @hugocxl/icons@latest @hugocxl/vectors@latest
+        run: npm install --no-save @hugocxl/design@latest @hugocxl/icons@latest @hugocxl/vectors@latest
       - name: Build website
         if: '!inputs.static-only'
         run: npm run build:site
