@@ -12,6 +12,10 @@ on:
       pre-release-command:
         type: string
         default: ''
+      version-command:
+        description: Run with VERSION set after CI versions a push that had no new CHANGELOG.md version (for files that repeat the version)
+        type: string
+        default: ''
       xcode-path:
         type: string
         default: /Applications/Xcode_27.1.app
@@ -54,6 +58,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -65,29 +70,112 @@ jobs:
           set -euo pipefail
           if [ ! -f scripts/commit-lint.py ]; then exit 0; fi
           if [ -n "$BEFORE" ] && [[ ! "$BEFORE" =~ ^0+$ ]] && git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA" 2>/dev/null; then
-            python3 scripts/commit-lint.py --range "$BEFORE..$GITHUB_SHA"
+            RANGE="$BEFORE..$GITHUB_SHA"
           else
-            python3 scripts/commit-lint.py --range "$GITHUB_SHA^!"
+            RANGE="$GITHUB_SHA^!"
           fi
+          # A push to main always releases; a message outside the format only warns there.
+          python3 scripts/commit-lint.py --range "$RANGE" \
+            || echo "::warning::Some pushed commit messages don't follow the format; the release notes use their subjects as written"
       - name: Pre-release checks
         if: inputs.pre-release-command != ''
         run: ${{ inputs.pre-release-command }}
-      - name: Tag and publish new versions
+      - name: Version, tag and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APP_NAME: ${{ inputs.app-name }}
+          BEFORE: ${{ github.event.before }}
+          VERSION_COMMAND: ${{ inputs.version-command }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898283+github-actions[bot]@users.noreply.github.com'
-          NEW="$(scripts/changelog.sh tag-new "$GITHUB_SHA")"
-          [ -n "$NEW" ] || { echo 'No new version to release'; exit 0; }
-          mapfile -t TAGS <<< "$NEW"
-          FAILED=0
-          for TAG in "${TAGS[@]}"; do
-            git push origin "refs/tags/$TAG" || { FAILED=1; continue; }
-            if gh release view "$TAG" > /dev/null 2>&1; then continue; fi
-            scripts/changelog.sh notes-version "${TAG#v}" > "$RUNNER_TEMP/notes.md"
-            gh release create "$TAG" --verify-tag --title "$APP_NAME ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md"
+          # Every push to main is a release. When the pushed commits don't add a CHANGELOG.md
+          # version (they skipped the commit-msg hook), write one from their subjects, run the
+          # repository's version-command and push it as one more commit, which is then released.
+          RELEASE_SHA="$GITHUB_SHA"
+          CHECK_FROM="$BEFORE"
+          cat > "$RUNNER_TEMP/version-push.py" <<'PY'
+          import datetime, re, subprocess, sys
+
+          # Give an unversioned push its version: when the pushed commits don't add a CHANGELOG.md
+          # version newer than the one before the push, write one from their subjects and print it.
+          before, after = sys.argv[1], sys.argv[2]
+          heading = re.compile(r"^## (\d+)\.(\d+)\.(\d+) - ", re.M)
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True).stdout
+
+
+          def top(rev):
+              match = heading.search(git("show", f"{rev}:CHANGELOG.md"))
+              return tuple(map(int, match.groups())) if match else None
+
+
+          known = bool(before) and not re.fullmatch("0+", before) and subprocess.run(
+              ["git", "merge-base", "--is-ancestor", before, after], capture_output=True).returncode == 0
+          current, previous = top(after), (top(before) if known else None)
+          if current and (previous is None or current > previous):
+              sys.exit(0)
+
+          span = f"{before}..{after}" if known else f"{after}^!"
+          subjects = [s for s in git("log", "--reverse", "--first-parent", "--no-merges", "--format=%s", span).splitlines() if s.strip()]
+          groups = {"Added": [], "Changed": [], "Removed": [], "Fixed": []}
+          minor = False
+          for subject in subjects or ["Changed: Maintenance."]:
+              match = re.fullmatch(r"(Added|Changed|Removed|Improved|Fixed): (.+)", subject)
+              kind, text = (match[1], match[2]) if match else ("Changed", subject)
+              minor = minor or kind in ("Added", "Changed", "Removed")
+              groups["Changed" if kind == "Improved" else kind].append(text if text.endswith(".") else f"{text}.")
+
+          changelog = open("CHANGELOG.md", encoding="utf-8").read()
+          versions = [tuple(map(int, m.groups())) for m in heading.finditer(changelog)] or [(0, 0, 0)]
+          high = max(versions)
+          version = f"{high[0]}.{high[1] + 1}.0" if minor else f"{high[0]}.{high[1]}.{high[2] + 1}"
+          block = f"## {version} - {datetime.date.today().isoformat()}\n\n"
+          for name, entries in groups.items():
+              if entries:
+                  block += f"### {name}\n\n" + "".join(f"- {entry}\n" for entry in entries) + "\n"
+          first = heading.search(changelog)
+          changelog = changelog[:first.start()] + block + changelog[first.start():] if first else changelog.rstrip() + "\n\n" + block
+          open("CHANGELOG.md", "w", encoding="utf-8").write(changelog)
+          print(version)
+          PY
+          NEW_VERSION="$(python3 "$RUNNER_TEMP/version-push.py" "$BEFORE" "$GITHUB_SHA")"
+          if [ -n "$NEW_VERSION" ]; then
+            if [ -n "$VERSION_COMMAND" ]; then VERSION="$NEW_VERSION" bash -c "$VERSION_COMMAND"; fi
+            git add -A
+            git commit -q -m "Changed: Version $NEW_VERSION collects the changes of this push. [skip ci]"
+            if ! git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then
+              echo "::error::$GITHUB_REF_NAME moved on while versioning; the next push releases these changes"
+              exit 1
+            fi
+            CHECK_FROM="$GITHUB_SHA"
+            RELEASE_SHA="$(git rev-parse HEAD)"
+            echo "::notice::The push had no new version; released it as $NEW_VERSION"
+          fi
+          echo "RELEASE_SHA=$RELEASE_SHA" >> "$GITHUB_ENV"
+          # Tag every version since the newest tag, then make sure each one, and above all the
+          # version this push ends on, has a GitHub release, even when its tag was pushed by hand.
+          scripts/changelog.sh tag-new "$RELEASE_SHA" > /dev/null
+          VERSION="$(scripts/changelog.sh version "$RELEASE_SHA")"
+          if ! git rev-parse --verify --quiet "refs/tags/v$VERSION" > /dev/null; then
+            git tag -a "v$VERSION" -m "$APP_NAME $VERSION" "$RELEASE_SHA"
+          fi
+          REMOTE_TAGS="$(git ls-remote --tags --refs origin | sed 's#.*refs/tags/##' | sort)"
+          for TAG in $(comm -23 <(git tag --list 'v[0-9]*' | sort) <(printf '%s\n' "$REMOTE_TAGS")); do
+            git push origin "refs/tags/$TAG" || echo "::warning::GitHub refused tag $TAG"
           done
-          exit "$FAILED"
+          LAST="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is already released"
+          else
+            scripts/changelog.sh notes "${LAST#v}" > "$RUNNER_TEMP/notes.md"
+            [ -s "$RUNNER_TEMP/notes.md" ] || scripts/changelog.sh notes-version "$VERSION" > "$RUNNER_TEMP/notes.md"
+            gh release create "v$VERSION" --verify-tag --latest --title "$APP_NAME $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          # The versioning commit skips CI, so deploy the site for it here.
+          if [ "$RELEASE_SHA" != "$GITHUB_SHA" ] && [ -f .github/workflows/pages.yml ]; then
+            gh workflow run pages.yml --ref "$GITHUB_REF_NAME" || echo "::warning::Couldn't start the Pages deploy"
+          fi

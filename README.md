@@ -19,10 +19,12 @@ jobs:
 | --- | --- |
 | `reusable-ci.yml` | Repository hygiene, commit-message lint, optional Xcode selection, then `validate-command`. |
 | `reusable-release-macos.yml` | Versions the pushed commits, validates, signs, notarizes and publishes a macOS app release (stable or beta). |
-| `reusable-release-tag.yml` | Tags new versions from `CHANGELOG.md` and publishes GitHub releases. |
+| `reusable-release-tag.yml` | Tags new versions from `CHANGELOG.md` and publishes a GitHub release for the version each push ends on. |
 | `reusable-pages.yml` | Builds a `website/` folder with npm and deploys it to GitHub Pages. |
 
 The inputs of each workflow are listed at the top of its file.
+
+**Every push to main is a release.** The commit-msg hook gives each commit a `CHANGELOG.md` version. When a push arrives without one (a commit made without the hook, on github.com or by a bot), both release workflows write the version from the pushed commit subjects, run the repository's `version-command` with `VERSION` set for files that repeat it, push that as a `[skip ci]` commit and release it. Commit messages outside the format only warn on main, so they never block a release.
 
 ## Templates
 
