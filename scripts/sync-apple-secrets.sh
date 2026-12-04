@@ -3,7 +3,8 @@
 #
 # Credentials are kept in the login keychain under the service "hugocxl-apple-release";
 # this script copies them into the GitHub Actions secrets that
-# .github/workflows/reusable-release-macos.yml reads, for every macOS app repo.
+# .github/workflows/reusable-release-macos.yml reads, for every macOS app repo (and macbox's own
+# release.yml, which reads the same names).
 #
 # Usage:
 #   scripts/sync-apple-secrets.sh store-certificate <DeveloperID.p12>
@@ -26,10 +27,12 @@ REPOS=(
     "hugocxl/filmatte|Filmatte update signing key|filmatte-release"
     "hugocxl/snapshot||"
     "hugocxl/screencap||"
+    "hugocxl/superroutine||"
+    "hugocxl/macbox||"
 )
 LEGACY_SECRETS=(APPLE_ID APPLE_APP_SPECIFIC_PASSWORD)
 
-usage() { sed -n '7,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+usage() { sed -n '8,18p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 keep() { security add-generic-password -U -s "$SERVICE" -a "$1" -w "$2" -T /usr/bin/security >/dev/null; }
 read_item() {
     security find-generic-password -s "$SERVICE" -a "$1" -w 2>/dev/null \
