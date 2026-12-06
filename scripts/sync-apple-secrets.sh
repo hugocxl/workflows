@@ -13,6 +13,10 @@
 #   scripts/sync-apple-secrets.sh store-api-key <AuthKey_KEYID.p8> <issuer-id>
 #       Keeps an App Store Connect API key for notarization and saves the local
 #       notarytool profile "notary" (NOTARY_KEYCHAIN_PROFILE=notary).
+#   scripts/sync-apple-secrets.sh create-update-key <repo>
+#       Creates the Ed25519 key that signs the app's update.json feed, keeps it in the
+#       login keychain and prints only its public key, the one the app embeds. A key
+#       that already exists is kept, and its public key printed again.
 #   scripts/sync-apple-secrets.sh [repo...]
 #       Pushes the secrets to the given repos, or to every repo in REPOS.
 #
@@ -26,13 +30,13 @@ REPOS=(
     "hugocxl/tab|Tab update signing key|tab-release"
     "hugocxl/filmatte|Filmatte update signing key|filmatte-release"
     "hugocxl/snapshot||"
-    "hugocxl/screencap||"
-    "hugocxl/superroutine||"
-    "hugocxl/macbox||"
+    "hugocxl/screencap|Screencap update signing key|screencap-release"
+    "hugocxl/superroutine|Superroutine update signing key|superroutine-release"
+    "hugocxl/macbox|MacBox update signing key|macbox-release"
 )
 LEGACY_SECRETS=(APPLE_ID APPLE_APP_SPECIFIC_PASSWORD)
 
-usage() { sed -n '8,18p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+usage() { sed -n '8,22p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 keep() { security add-generic-password -U -s "$SERVICE" -a "$1" -w "$2" -T /usr/bin/security >/dev/null; }
 read_item() {
     security find-generic-password -s "$SERVICE" -a "$1" -w 2>/dev/null \
@@ -65,6 +69,65 @@ store-api-key)
     keep asc-api-key-id "$KEY_ID"
     keep asc-api-issuer-id "$3"
     echo "Kept API key $KEY_ID in the keychain ($SERVICE) and the notarytool profile \"notary\""
+    ;;
+create-update-key)
+    [ "$#" = 2 ] || usage
+    UPDATE_SERVICE=''
+    for ENTRY in "${REPOS[@]}"; do
+        IFS='|' read -r REPO SERVICE_NAME ACCOUNT_NAME <<<"$ENTRY"
+        if [ "$REPO" = "$2" ] || [ "${REPO#*/}" = "$2" ]; then
+            UPDATE_REPO="$REPO" UPDATE_SERVICE="$SERVICE_NAME" UPDATE_ACCOUNT="$ACCOUNT_NAME"
+        fi
+    done
+    [ -n "$UPDATE_SERVICE" ] || { echo "Error: REPOS names no update signing key for $2" >&2; exit 1; }
+    export UPDATE_REPO UPDATE_SERVICE UPDATE_ACCOUNT
+    # The key is the base64 of its raw 32 bytes, the encoding UPDATE_SIGNING_KEY and update-feed.swift
+    # use. It goes from CryptoKit to the keychain inside one process and is never printed.
+    swift - <<'SWIFT'
+import CryptoKit
+import Foundation
+import Security
+
+let environment = ProcessInfo.processInfo.environment
+let service = environment["UPDATE_SERVICE"]!, account = environment["UPDATE_ACCOUNT"]!
+let query: [String: Any] = [
+    kSecClass as String: kSecClassGenericPassword,
+    kSecAttrService as String: service,
+    kSecAttrAccount as String: account,
+]
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("Error: \(message)\n".utf8))
+    exit(1)
+}
+var lookup = query
+lookup[kSecReturnData as String] = true
+var existing: CFTypeRef?
+let status = SecItemCopyMatching(lookup as CFDictionary, &existing)
+let key: Curve25519.Signing.PrivateKey
+if status == errSecSuccess {
+    guard let stored = existing as? Data,
+        let raw = Data(
+            base64Encoded: String(decoding: stored, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)),
+        let kept = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw)
+    else { fail("the keychain item \"\(service)\" is not a base64 Ed25519 key") }
+    key = kept
+    print("The keychain already has \"\(service)\"; it is kept")
+} else if status == errSecItemNotFound {
+    key = Curve25519.Signing.PrivateKey()
+    var item = query
+    item[kSecValueData as String] = Data(key.rawRepresentation.base64EncodedString().utf8)
+    let added = SecItemAdd(item as CFDictionary, nil)
+    guard added == errSecSuccess else {
+        fail("the keychain refused the key: \(SecCopyErrorMessageString(added, nil) as String? ?? "\(added)")")
+    }
+    print("Kept a new key in the keychain as \"\(service)\" (account \(account))")
+} else {
+    fail("the keychain lookup failed: \(SecCopyErrorMessageString(status, nil) as String? ?? "\(status)")")
+}
+print("\(environment["UPDATE_REPO"]!) update public key: \(key.publicKey.rawRepresentation.base64EncodedString())")
+SWIFT
+    echo "Embed the public key in the app, then run $(basename "$0") ${UPDATE_REPO#*/} to set UPDATE_SIGNING_KEY"
     ;;
 store-*|-*) usage ;;
 *)

@@ -33,8 +33,23 @@ and prepends the `CHANGELOG.md` entry, `post-commit` tags `vX.Y.Z`) and `scripts
 (`changelog.sh`, `commit-lint.py`, `check-changelog.py`, `dev-signing.sh`, `tag-beta.sh`,
 `worktree.sh`).
 
+## Update feed of the paid Mac apps
+
+A release that passes `update-feed-app: <appID>` to `reusable-release-macos.yml` (the hugocxl.com
+app id: `filmatte`, `screencap`, `superroutine`, `macbox`) publishes one signed `update.json` for
+its single `.dmg`, in the same format for every app. The download URL is
+`https://api.hugocxl.com/v1/downloads/<appID>/<version>`, and the feed is signed with the app's
+Ed25519 key in the `UPDATE_SIGNING_KEY` secret, which is then required. The feed replaces the
+`update.json` listed in `artifact-paths` (or is added as `build/release/update.json`), and a
+`SHA256SUMS` beside it that lists `update.json` is written again.
+
+`scripts/update-feed.swift` is the generator: `write <appID> <version> <dmg> <output>`,
+`verify <appID> <update.json> <public-key>` and `self-test`. A release that doesn't use the
+reusable workflow runs it directly.
+
 ## Apple release secrets
 
 `scripts/sync-apple-secrets.sh` keeps the Developer ID certificate and App Store Connect API key
-in the login keychain and pushes them to the GitHub Actions secrets of every macOS app repository.
-Run it without arguments for usage.
+in the login keychain and pushes them to the GitHub Actions secrets of every macOS app repository,
+with each app's update signing key. `create-update-key <repo>` creates that key and prints its
+public half. Run it with `--help` for usage.

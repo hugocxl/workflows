@@ -13,5 +13,6 @@ jobs:
       xcode-path: ''
       validate-command: >-
         for f in scripts/*.sh templates/scripts/*.sh templates/githooks/* .githooks/*; do bash -n "$f"; done &&
-        python3 -m py_compile scripts/commit-lint.py templates/scripts/*.py &&
-        cmp scripts/commit-lint.py templates/scripts/commit-lint.py
+        python3 -m py_compile scripts/*.py templates/scripts/*.py &&
+        cmp scripts/commit-lint.py templates/scripts/commit-lint.py &&
+        python3 scripts/embed-update-feed.py --check
