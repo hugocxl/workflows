@@ -17,6 +17,13 @@
 #       Creates the Ed25519 key that signs the app's update.json feed, keeps it in the
 #       login keychain and prints only its public key, the one the app embeds. A key
 #       that already exists is kept, and its public key printed again.
+#   scripts/sync-apple-secrets.sh create-deploy-key
+#       Creates the read-only deploy key through which app CI fetches the private
+#       hugocxl/subscriptionkit package: adds its public half to that repo and keeps the
+#       private half in the login keychain. A key that already exists is kept.
+#   scripts/sync-apple-secrets.sh sync-deploy-key [repo...]
+#       Pushes only SUBSCRIPTIONKIT_DEPLOY_KEY to the given repos, or to every repo in
+#       DEPLOY_KEY_REPOS.
 #   scripts/sync-apple-secrets.sh [repo...]
 #       Pushes the secrets to the given repos, or to every repo in REPOS.
 #
@@ -35,13 +42,28 @@ REPOS=(
     "hugocxl/macbox|MacBox update signing key|macbox-release"
 )
 LEGACY_SECRETS=(APPLE_ID APPLE_APP_SPECIFIC_PASSWORD)
+# The app repos whose Swift packages depend on the private hugocxl/subscriptionkit. Their CI and
+# release jobs read it over SSH with this read-only deploy key (secret SUBSCRIPTIONKIT_DEPLOY_KEY).
+DEPLOY_KEY_REPOS=(hugocxl/filmatte hugocxl/screencap hugocxl/superroutine hugocxl/macbox)
+DEPLOY_KEY_REPO=hugocxl/subscriptionkit
+DEPLOY_KEY_ACCOUNT=subscriptionkit-deploy-key
+DEPLOY_KEY_TITLE='app CI (read-only)'
 
-usage() { sed -n '8,22p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
+usage() { sed -n '8,29p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 keep() { security add-generic-password -U -s "$SERVICE" -a "$1" -w "$2" -T /usr/bin/security >/dev/null; }
 read_item() {
     security find-generic-password -s "$SERVICE" -a "$1" -w 2>/dev/null \
         || { echo "Error: the keychain has no $SERVICE \"$1\"; run $(basename "$0") ${2:-store-certificate} first" >&2; exit 1; }
 }
+# wanted <repo> [name...]: true when no names are given, or one is the repo or its short name.
+wanted() {
+    local REPO="$1" WANT; shift
+    [ "$#" = 0 ] && return 0
+    for WANT in "$@"; do [ "$REPO" = "$WANT" ] || [ "${REPO#*/}" = "$WANT" ] && return 0; done
+    return 1
+}
+# The keychain keeps the deploy key's OpenSSH private key file base64-encoded on one line.
+deploy_key() { read_item "$DEPLOY_KEY_ACCOUNT" create-deploy-key | base64 --decode; }
 
 case "${1:-}" in
 store-certificate)
@@ -129,20 +151,49 @@ print("\(environment["UPDATE_REPO"]!) update public key: \(key.publicKey.rawRepr
 SWIFT
     echo "Embed the public key in the app, then run $(basename "$0") ${UPDATE_REPO#*/} to set UPDATE_SIGNING_KEY"
     ;;
-store-*|-*) usage ;;
+create-deploy-key)
+    [ "$#" = 1 ] || usage
+    if security find-generic-password -s "$SERVICE" -a "$DEPLOY_KEY_ACCOUNT" >/dev/null 2>&1; then
+        echo "The keychain already has $SERVICE \"$DEPLOY_KEY_ACCOUNT\"; it is kept"
+        exit 0
+    fi
+    WORK="$(mktemp -d)"
+    trap 'rm -rf "$WORK"' EXIT
+    ssh-keygen -q -t ed25519 -N '' -C "$DEPLOY_KEY_REPO $DEPLOY_KEY_TITLE" -f "$WORK/key"
+    KEY_ID="$(gh api "repos/$DEPLOY_KEY_REPO/keys" -f title="$DEPLOY_KEY_TITLE" -f key="$(cat "$WORK/key.pub")" \
+        -F read_only=true --jq .id)"
+    # security -i reads the command on stdin, so the private key never appears in the process list.
+    printf 'add-generic-password -U -s %s -a %s -l "%s" -T /usr/bin/security -w %s\n' "$SERVICE" \
+        "$DEPLOY_KEY_ACCOUNT" "$DEPLOY_KEY_REPO read-only deploy key for app CI" "$(base64 -i "$WORK/key")" | security -i
+    if ! security find-generic-password -s "$SERVICE" -a "$DEPLOY_KEY_ACCOUNT" >/dev/null 2>&1; then
+        gh api -X DELETE "repos/$DEPLOY_KEY_REPO/keys/$KEY_ID" >/dev/null
+        echo "Error: the keychain refused the deploy key; removed it from $DEPLOY_KEY_REPO again" >&2
+        exit 1
+    fi
+    echo "Added read-only deploy key $KEY_ID to $DEPLOY_KEY_REPO and kept it in the keychain ($SERVICE \"$DEPLOY_KEY_ACCOUNT\")"
+    echo "Run $(basename "$0") sync-deploy-key to set SUBSCRIPTIONKIT_DEPLOY_KEY"
+    ;;
+sync-deploy-key)
+    shift
+    DEPLOY_KEY="$(deploy_key)"
+    for REPO in "${DEPLOY_KEY_REPOS[@]}"; do
+        wanted "$REPO" "$@" || continue
+        printf '%s\n' "$DEPLOY_KEY" | gh secret set SUBSCRIPTIONKIT_DEPLOY_KEY --repo "$REPO" >/dev/null
+        echo "==> $REPO"
+        echo "    set SUBSCRIPTIONKIT_DEPLOY_KEY"
+    done
+    ;;
+store-*|create-*|sync-*|-*) usage ;;
 *)
     P12="$(read_item developer-id-p12)"
     P12_PASSWORD="$(read_item developer-id-p12-password)"
     P8="$(read_item asc-api-key-p8 store-api-key)"
     KEY_ID="$(read_item asc-api-key-id store-api-key)"
     ISSUER="$(read_item asc-api-issuer-id store-api-key)"
+    DEPLOY_KEY="$(deploy_key)"
     for ENTRY in "${REPOS[@]}"; do
         IFS='|' read -r REPO UPDATE_SERVICE UPDATE_ACCOUNT <<<"$ENTRY"
-        if [ "$#" -gt 0 ]; then
-            MATCH=false
-            for WANT in "$@"; do [ "$REPO" = "$WANT" ] || [ "${REPO#*/}" = "$WANT" ] && MATCH=true; done
-            $MATCH || continue
-        fi
+        wanted "$REPO" "$@" || continue
         echo "==> $REPO"
         put() { printf '%s' "$2" | gh secret set "$1" --repo "$REPO" >/dev/null; echo "    set $1"; }
         put DEVELOPER_ID_APPLICATION_CERTIFICATE "$P12"
@@ -155,6 +206,9 @@ store-*|-*) usage ;;
             SIGNING_KEY="$(security find-generic-password -s "$UPDATE_SERVICE" -a "$UPDATE_ACCOUNT" -w)" \
                 || { echo "Error: the keychain has no \"$UPDATE_SERVICE\"" >&2; exit 1; }
             put UPDATE_SIGNING_KEY "$SIGNING_KEY"
+        fi
+        if printf '%s\n' "${DEPLOY_KEY_REPOS[@]}" | grep -qx "$REPO"; then
+            put SUBSCRIPTIONKIT_DEPLOY_KEY "$DEPLOY_KEY"$'\n'
         fi
         EXISTING="$(gh secret list --repo "$REPO" --json name --jq '.[].name')"
         for NAME in "${LEGACY_SECRETS[@]}"; do

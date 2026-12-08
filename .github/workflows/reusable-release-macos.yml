@@ -44,6 +44,9 @@ on:
       timeout-minutes:
         type: number
         default: 90
+    # Secrets are not declared: callers pass `secrets: inherit` (the Apple release secrets from
+    # scripts/sync-apple-secrets.sh). The optional SUBSCRIPTIONKIT_DEPLOY_KEY, a read-only deploy key of the private
+    # hugocxl/subscriptionkit, makes the job fetch that package over SSH with it, through git and xcodebuild.
 
 permissions:
   contents: read
@@ -64,6 +67,41 @@ jobs:
         with:
           fetch-depth: 0
           path: ${{ inputs.checkout-subdir }}
+      - name: Reach the private subscriptionkit package
+        env:
+          SUBSCRIPTIONKIT_DEPLOY_KEY: ${{ secrets.SUBSCRIPTIONKIT_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SUBSCRIPTIONKIT_DEPLOY_KEY" ]; then exit 0; fi
+          # hugocxl/subscriptionkit is private. Packages name it by its https URL; git rewrites that to SSH, where
+          # this job's own agent holds the read-only deploy key (workflows scripts/sync-apple-secrets.sh). The agent,
+          # known_hosts and git settings live in this job, so a self-hosted Mac's ~/.ssh and ~/.gitconfig stay
+          # untouched; "Stop the subscriptionkit SSH agent" undoes the rest.
+          DIR="$RUNNER_TEMP/subscriptionkit-ssh"
+          mkdir -p "$DIR"
+          chmod 700 "$DIR"
+          # GitHub's published SSH host key (api.github.com/meta), pinned instead of trusted from ssh-keyscan.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$DIR/known_hosts"
+          eval "$(ssh-agent -s -a "$DIR/agent.sock")" > /dev/null
+          echo "SUBSCRIPTIONKIT_SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          printf '%s\n' "$SUBSCRIPTIONKIT_DEPLOY_KEY" | ssh-add -q -
+          ssh-add -L > "$DIR/deploy_key.pub"
+          export SSH_AUTH_SOCK
+          export GIT_SSH_COMMAND="ssh -F /dev/null -o UserKnownHostsFile=$DIR/known_hosts -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -i $DIR/deploy_key.pub"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=url.git@github.com:hugocxl/subscriptionkit.insteadOf
+          export GIT_CONFIG_VALUE_0=https://github.com/hugocxl/subscriptionkit
+          for NAME in SSH_AUTH_SOCK GIT_SSH_COMMAND GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; do
+            echo "$NAME=${!NAME}" >> "$GITHUB_ENV"
+          done
+          if command -v defaults > /dev/null; then
+            # xcodebuild only uses the system git (which reads the settings above) when this is YES; the name reads
+            # backwards. The previous value is restored at the end.
+            echo "SUBSCRIPTIONKIT_XCODE_SCM=$(defaults read com.apple.dt.Xcode IDEPackageSupportUseBuiltinSCM 2>/dev/null || echo unset)" >> "$GITHUB_ENV"
+            defaults write com.apple.dt.Xcode IDEPackageSupportUseBuiltinSCM -bool YES
+          fi
+          # Fail here, not in the middle of a build.
+          git ls-remote https://github.com/hugocxl/subscriptionkit.git HEAD > /dev/null
       - name: Lint commit messages
         env:
           BEFORE: ${{ github.event.before }}
@@ -765,3 +803,13 @@ jobs:
           if [ "${#SEARCH_LIST[@]}" -gt 0 ]; then security list-keychains -d user -s "${SEARCH_LIST[@]}"; fi
           rmdir "$LOCK" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/release-certificate.p12" "$RUNNER_TEMP/AuthKey.p8"
+      - name: Stop the subscriptionkit SSH agent
+        if: always() && env.SUBSCRIPTIONKIT_SSH_AGENT_PID != ''
+        run: |
+          kill "$SUBSCRIPTIONKIT_SSH_AGENT_PID" 2> /dev/null || true
+          rm -rf "$RUNNER_TEMP/subscriptionkit-ssh"
+          case "${SUBSCRIPTIONKIT_XCODE_SCM:-}" in
+            unset) defaults delete com.apple.dt.Xcode IDEPackageSupportUseBuiltinSCM 2> /dev/null || true ;;
+            1) defaults write com.apple.dt.Xcode IDEPackageSupportUseBuiltinSCM -bool YES ;;
+            0) defaults write com.apple.dt.Xcode IDEPackageSupportUseBuiltinSCM -bool NO ;;
+          esac

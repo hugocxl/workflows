@@ -53,3 +53,10 @@ reusable workflow runs it directly.
 in the login keychain and pushes them to the GitHub Actions secrets of every macOS app repository,
 with each app's update signing key. `create-update-key <repo>` creates that key and prints its
 public half. Run it with `--help` for usage.
+
+The paid apps depend on the private `hugocxl/subscriptionkit`. `create-deploy-key` adds a read-only
+deploy key to it and keeps the private half in the keychain; `sync-deploy-key` (or a full sync)
+pushes it as `SUBSCRIPTIONKIT_DEPLOY_KEY` to those apps. When a caller passes that secret,
+`reusable-ci.yml` and `reusable-release-macos.yml` fetch the package over SSH with it: a job-only
+ssh-agent, GitHub's pinned host key, a git `insteadOf` rewrite of its https URL, and Xcode set to
+resolve packages with the system git.
