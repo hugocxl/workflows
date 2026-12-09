@@ -47,6 +47,12 @@ Ed25519 key in the `UPDATE_SIGNING_KEY` secret, which is then required. The feed
 `verify <appID> <update.json> <public-key>` and `self-test`. A release that doesn't use the
 reusable workflow runs it directly.
 
+## Manual releases
+
+`scripts/release-app.sh <repo> <App> <appID> <artifact patterns...>` does what
+`reusable-release-macos.yml` does, on a Mac whose login keychain holds the signing identities. The
+private app repos are released with it for now; see AGENTS.md.
+
 ## Apple release secrets
 
 `scripts/sync-apple-secrets.sh` keeps the Developer ID certificate and App Store Connect API key

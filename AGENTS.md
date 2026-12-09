@@ -58,10 +58,13 @@ For now the private app repos are released by hand from the Mac mini M2 Pro, not
 workflows: GitHub Actions minutes are paid for private repositories, and Hugo has chosen not to
 use Actions for them yet. The workflows here stay the target state; keep them working and
 backward-compatible. The manual stand-in for `reusable-release-macos.yml` is
-`~/.release-app.sh <repo> <App> <appID> <artifact patterns...>` (on the Mac mini M2 Pro and the
-MacBook Air, not in this repository). Run it on the mini in a Tab session there, because over
-plain SSH its login keychain is locked. It builds from `~/repos/<repo>` at the tagged `main` and
-uses `~/repos/workflows/scripts/update-feed.swift` for the feed.
+`scripts/release-app.sh <repo> <App> <appID> <artifact patterns...>`; on the Mac mini M2 Pro and the MacBook Air, `~/.release-app.sh` is a
+link to it in `~/repos/workflows`, so pull that checkout before releasing. Run it on the mini in
+a Tab session there, because over plain SSH its login keychain is locked. It fast-forwards
+`~/repos/<repo>` to `origin/main`, which must already carry its `vX.Y.Z` tag, runs the app's
+`scripts/release.sh`, then writes and signs the update feed with `scripts/update-feed.swift` and
+publishes the GitHub release. When you change what the release workflow does, change this script
+to match.
 
 ## Check before you commit
 

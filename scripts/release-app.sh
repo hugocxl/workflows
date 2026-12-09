@@ -1,0 +1,63 @@
+#!/bin/bash
+# Manual stand-in for reusable-release-macos.yml while the private app repos are released by hand
+# (see AGENTS.md, Releases today). Run it on the Mac mini M2 Pro in a Tab session (over plain SSH
+# its login keychain is locked) or on the MacBook Air; both keychains hold the signing identities.
+# Usage: scripts/release-app.sh <repo> <AppName> <appID> <artifact pattern>...
+# Builds ~/repos/<repo> at origin/main, which must already carry its vX.Y.Z tag.
+# Patterns may use ${RELEASE_VERSION}.
+set -euo pipefail
+REPO="$1" APP_NAME="$2" APP_ID="$3"; shift 3
+PATTERNS=("$@")
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+cd ~/repos/"$REPO"
+[ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "Error: uncommitted changes in ~/repos/$REPO" >&2; exit 1; }
+git fetch -q origin --tags --force
+git checkout -q main
+git merge -q --ff-only origin/main
+RELEASE_VERSION="$(sed -n 's/^## \([0-9][0-9.]*\) - .*/\1/p' CHANGELOG.md | head -1)"
+TAG="v$RELEASE_VERSION"
+[ "$(git rev-parse "$TAG^{commit}")" = "$(git rev-parse HEAD)" ] || { echo "Error: $TAG is not HEAD" >&2; exit 1; }
+if gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null | grep -q false; then
+    echo "$APP_NAME $RELEASE_VERSION is already released"; exit 0
+fi
+export RELEASE_VERSION RELEASE_CHANNEL=stable REQUIRE_NOTARIZATION=1 APPLE_TEAM_ID=JFMWLVS6WR
+export NOTARY_KEYCHAIN_PROFILE=notary KEYCHAIN_PROFILE=notary
+CODESIGN_IDENTITY="$(security find-identity -v -p codesigning | awk '/Developer ID Application:/ {print $2; exit}')"
+export CODESIGN_IDENTITY SIGNING_IDENTITY="$CODESIGN_IDENTITY"
+echo "==> $APP_NAME $RELEASE_VERSION ($(git rev-parse --short HEAD)) with $CODESIGN_IDENTITY"
+scripts/release.sh
+
+expand() { local p="${1//\$\{RELEASE_VERSION\}/$RELEASE_VERSION}"; for m in $p; do [ -e "$m" ] && echo "$m"; done; return 0; }
+DMGS=() FEED=build/release/update.json SUMS=()
+for p in "${PATTERNS[@]}"; do
+    case "$(basename "$p")" in update.json) FEED="${p//\$\{RELEASE_VERSION\}/$RELEASE_VERSION}" ;; esac
+    while IFS= read -r m; do
+        case "$m" in *.dmg) DMGS+=("$m") ;; */SHA256SUMS|SHA256SUMS) SUMS+=("$m") ;; esac
+    done < <(expand "$p")
+done
+[ "${#DMGS[@]}" = 1 ] || { echo "Error: need exactly one .dmg, found ${#DMGS[@]}" >&2; exit 1; }
+UPDATE_SIGNING_KEY="$(security find-generic-password -s "$APP_NAME update signing key" -a "$APP_ID-release" -w)"
+export UPDATE_SIGNING_KEY
+mkdir -p "$(dirname "$FEED")"
+swift "$HERE/update-feed.swift" write "$APP_ID" "$RELEASE_VERSION" "${DMGS[0]}" "$FEED"
+unset UPDATE_SIGNING_KEY
+cat "$FEED"
+for SUM in ${SUMS[@]+"${SUMS[@]}"}; do
+    [ "$(dirname "$SUM")" = "$(dirname "$FEED")" ] && grep -q '[ *]update\.json$' "$SUM" || continue
+    NAMES=(); while read -r _ NAME; do NAMES+=("${NAME#\*}"); done < "$SUM"
+    (cd "$(dirname "$SUM")" && shasum -a 256 "${NAMES[@]}" > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
+done
+
+ASSETS=()
+for p in "${PATTERNS[@]}"; do while IFS= read -r m; do ASSETS+=("$m"); done < <(expand "$p"); done
+[[ " ${ASSETS[*]} " == *" $FEED "* ]] || ASSETS+=("$FEED")
+PREVIOUS="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+NOTES="$(mktemp)"; scripts/changelog.sh notes "${PREVIOUS#v}" > "$NOTES"
+gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --draft --latest=false --prerelease=false \
+    --title "$APP_NAME $RELEASE_VERSION" --notes-file "$NOTES"
+gh release upload "$TAG" --clobber "${ASSETS[@]}"
+for A in "${ASSETS[@]}"; do
+    test "$(gh release view "$TAG" --json assets --jq ".assets[] | select(.name == \"$(basename "$A")\") | .size")" = "$(stat -f %z "$A")"
+done
+gh release edit "$TAG" --draft=false --prerelease=false --latest
+echo "==> Released $APP_NAME $RELEASE_VERSION"
