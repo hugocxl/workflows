@@ -21,7 +21,17 @@ if gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null | grep -q fal
     echo "$APP_NAME $RELEASE_VERSION is already released"; exit 0
 fi
 export RELEASE_VERSION RELEASE_CHANNEL=stable REQUIRE_NOTARIZATION=1 APPLE_TEAM_ID=JFMWLVS6WR
-export NOTARY_KEYCHAIN_PROFILE=notary KEYCHAIN_PROFILE=notary
+# Notarize with the notarytool profile "notary" when this Mac has one; otherwise with the App
+# Store Connect API key kept under "hugocxl-apple-release", written to a file removed on exit.
+if xcrun notarytool history --keychain-profile notary >/dev/null 2>&1; then
+    export NOTARY_KEYCHAIN_PROFILE=notary KEYCHAIN_PROFILE=notary
+else
+    ASC_KEY_DIR="$(mktemp -d)"; trap 'rm -rf "$ASC_KEY_DIR"' EXIT
+    security find-generic-password -s hugocxl-apple-release -a asc-api-key-p8 -w | base64 -D > "$ASC_KEY_DIR/key.p8"
+    APPLE_API_KEY_ID="$(security find-generic-password -s hugocxl-apple-release -a asc-api-key-id -w)"
+    APPLE_API_ISSUER_ID="$(security find-generic-password -s hugocxl-apple-release -a asc-api-issuer-id -w)"
+    export APPLE_API_KEY_PATH="$ASC_KEY_DIR/key.p8" APPLE_API_KEY_ID APPLE_API_ISSUER_ID
+fi
 CODESIGN_IDENTITY="$(security find-identity -v -p codesigning | awk '/Developer ID Application:/ {print $2; exit}')"
 export CODESIGN_IDENTITY SIGNING_IDENTITY="$CODESIGN_IDENTITY"
 echo "==> $APP_NAME $RELEASE_VERSION ($(git rev-parse --short HEAD)) with $CODESIGN_IDENTITY"
